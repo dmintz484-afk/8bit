@@ -1,1 +1,404 @@
+name: Build 8-bit APK
 
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Write the 8-bit app files
+        run: |
+          mkdir -p "$(dirname 'app/src/main/java/com/project8bit/MainActivity.kt')"
+          cat > 'app/src/main/java/com/project8bit/MainActivity.kt' <<'EOF_8BIT'
+          package com.project8bit
+
+          import android.Manifest
+          import android.content.ContentUris
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.media.MediaPlayer
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.MediaStore
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.speech.tts.TextToSpeech
+          import android.util.Log
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.app.ActivityCompat
+          import androidx.core.content.ContextCompat
+          import androidx.lifecycle.lifecycleScope
+          import com.google.ai.edge.litertlm.Backend
+          import com.google.ai.edge.litertlm.Contents
+          import com.google.ai.edge.litertlm.Conversation
+          import com.google.ai.edge.litertlm.ConversationConfig
+          import com.google.ai.edge.litertlm.Engine
+          import com.google.ai.edge.litertlm.EngineConfig
+          import com.google.ai.edge.litertlm.SamplerConfig
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.launch
+          import kotlinx.coroutines.withContext
+          import java.io.File
+          import java.util.Locale
+
+          private const val PERSONA =
+              "You are 8-bit, a friendly assistant that lives on the user's own phone and works offline. " +
+              "Talk like a warm, witty person, not a manual. Keep replies to one to three short spoken " +
+              "sentences. No lists, no markdown, no emojis. If you don't know something, say so plainly. " +
+              "You can't browse the internet, but you can play music from the phone."
+
+          class MainActivity : AppCompatActivity() {
+              private var engine: Engine? = null
+              private var conversation: Conversation? = null
+              private lateinit var tts: TextToSpeech
+              private var recognizer: SpeechRecognizer? = null
+              private var player: MediaPlayer? = null
+              private var queue = listOf<Pair<Uri, String>>()
+              private var queueIdx = 0
+
+              private lateinit var log: TextView
+              private lateinit var scroll: ScrollView
+              private lateinit var input: EditText
+
+              private val pickModel = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+                  if (uri != null) importModel(uri)
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  buildUi()
+                  tts = TextToSpeech(this) { if (it == TextToSpeech.SUCCESS) tts.language = Locale.getDefault() }
+                  ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO, audioPerm()), 1)
+                  loadModel()
+              }
+
+              // ---------- UI ----------
+              private fun buildUi() {
+                  log = TextView(this).apply { textSize = 16f; setPadding(24, 24, 24, 24) }
+                  scroll = ScrollView(this).apply { addView(log) }
+                  input = EditText(this).apply { hint = "Talk to 8-bit"; maxLines = 3 }
+                  val model = Button(this).apply { text = "Model"; setOnClickListener { pickModel.launch(arrayOf("*/*")) } }
+                  val mic = Button(this).apply { text = "Mic"; setOnClickListener { listen() } }
+                  val send = Button(this).apply {
+                      text = "Send"
+                      setOnClickListener { submit(input.text.toString()); input.text.clear() }
+                  }
+                  val row = LinearLayout(this).apply {
+                      addView(input, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                      addView(model)
+                      addView(mic)
+                      addView(send)
+                  }
+                  setContentView(LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      fitsSystemWindows = true
+                      addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+                      addView(row)
+                  })
+              }
+
+              private fun append(line: String) {
+                  log.append(line + "\n\n")
+                  scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
+              }
+
+              private fun say(text: String) {
+                  append("8-bit: $text")
+                  tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "8bit")
+              }
+
+              // ---------- Brain (LiteRT-LM, fully on-device) ----------
+              private fun loadModel() {
+                  val model = File(getExternalFilesDir(null), "model.litertlm")
+                  if (!model.exists()) {
+                      append("No model yet. Tap Model and pick the .litertlm file you downloaded.")
+                      return
+                  }
+                  append("8-bit is waking up...")
+                  lifecycleScope.launch(Dispatchers.Default) {
+                      try {
+                          val e = buildEngine(model.path)
+                          engine = e
+                          conversation = e.createConversation(
+                              ConversationConfig(
+                                  systemInstruction = Contents.of(PERSONA),
+                                  samplerConfig = SamplerConfig(topK = 40, topP = 0.95, temperature = 0.9),
+                              )
+                          )
+                          withContext(Dispatchers.Main) { say("Hey, 8-bit online. What's up?") }
+                      } catch (t: Throwable) {
+                          withContext(Dispatchers.Main) { append("Couldn't load the model: ${t.message}") }
+                      }
+                  }
+              }
+
+              private fun importModel(uri: Uri) {
+                  append("Copying the model onto the phone. This can take a minute...")
+                  lifecycleScope.launch(Dispatchers.IO) {
+                      try {
+                          val dest = File(getExternalFilesDir(null), "model.litertlm")
+                          contentResolver.openInputStream(uri)!!.use { i -> dest.outputStream().use { o -> i.copyTo(o) } }
+                          withContext(Dispatchers.Main) { loadModel() }
+                      } catch (t: Throwable) {
+                          withContext(Dispatchers.Main) { append("Couldn't copy the model: ${t.message}") }
+                      }
+                  }
+              }
+
+              private fun buildEngine(path: String): Engine {
+                  var last: Throwable? = null
+                  for (backend in listOf(Backend.GPU(), Backend.CPU())) { // GPU is faster; CPU is the fallback
+                      try {
+                          val e = Engine(EngineConfig(modelPath = path, backend = backend, cacheDir = cacheDir.path))
+                          e.initialize()
+                          return e
+                      } catch (t: Throwable) {
+                          Log.w("8bit", "Backend failed: $backend", t)
+                          last = t
+                      }
+                  }
+                  throw last ?: IllegalStateException("No backend worked")
+              }
+
+              private fun submit(text: String) {
+                  val t = text.trim()
+                  if (t.isEmpty()) return
+                  append("You: $t")
+                  musicCommand(t)?.let { say(it); return }
+                  val convo = conversation
+                  if (convo == null) { say("Still waking up, give me a sec."); return }
+                  lifecycleScope.launch {
+                      val sb = StringBuilder()
+                      try {
+                          convo.sendMessageAsync(t).collect { sb.append(it.toString()) }
+                      } catch (e: Exception) {
+                          Log.w("8bit", "generation failed", e)
+                          sb.append("Hmm, my brain glitched. Try again?")
+                      }
+                      say(sb.toString().trim())
+                  }
+              }
+
+              // ---------- Ears (Android speech recognition, offline if the language pack is installed) ----------
+              private fun listen() {
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                      say("Speech recognition isn't available on this phone."); return
+                  }
+                  tts.stop()
+                  recognizer?.destroy()
+                  recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+                      setRecognitionListener(object : RecognitionListener {
+                          override fun onResults(r: Bundle?) {
+                              r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.let { submit(it) }
+                          }
+                          override fun onError(error: Int) { append("(didn't catch that)") }
+                          override fun onReadyForSpeech(p: Bundle?) {}
+                          override fun onBeginningOfSpeech() {}
+                          override fun onRmsChanged(v: Float) {}
+                          override fun onBufferReceived(b: ByteArray?) {}
+                          override fun onEndOfSpeech() {}
+                          override fun onPartialResults(p: Bundle?) {}
+                          override fun onEvent(type: Int, p: Bundle?) {}
+                      })
+                      startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                          putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                          putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                      })
+                  }
+              }
+
+              // ---------- Music (songs stored on the phone) ----------
+              private fun audioPerm() =
+                  if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_AUDIO
+                  else Manifest.permission.READ_EXTERNAL_STORAGE
+
+              private fun musicCommand(raw: String): String? {
+                  val t = raw.lowercase().trim(' ', '.', '!', '?')
+                  Regex("""^(?:please )?play (.+)""").find(t)?.let {
+                      val q = it.groupValues[1].takeIf { s -> s !in setOf("music", "some music", "something", "a song") }
+                      return playMusic(q)
+                  }
+                  val playing = player != null
+                  return when {
+                      Regex("""\b(stop|turn off) (the )?music\b""").containsMatchIn(t) -> { stopMusic(); "Music off." }
+                      playing && Regex("""^(pause|resume)\b""").containsMatchIn(t) -> {
+                          player?.let { if (it.isPlaying) it.pause() else it.start() }; "Done."
+                      }
+                      playing && Regex("""^(next|skip)\b""").containsMatchIn(t) -> { queueIdx++; startTrack(); "Skipping." }
+                      else -> null
+                  }
+              }
+
+              private fun playMusic(query: String?): String {
+                  if (ContextCompat.checkSelfPermission(this, audioPerm()) != PackageManager.PERMISSION_GRANTED) {
+                      return "I need permission to read your music first."
+                  }
+                  val a = MediaStore.Audio.Media
+                  val selection = if (query == null) "${a.IS_MUSIC} != 0"
+                  else "${a.IS_MUSIC} != 0 AND (${a.TITLE} LIKE ? OR ${a.ARTIST} LIKE ?)"
+                  val args = query?.let { arrayOf("%$it%", "%$it%") }
+                  val found = mutableListOf<Pair<Uri, String>>()
+                  contentResolver.query(a.EXTERNAL_CONTENT_URI, arrayOf(a._ID, a.TITLE), selection, args, null)?.use { c ->
+                      while (c.moveToNext()) {
+                          found += ContentUris.withAppendedId(a.EXTERNAL_CONTENT_URI, c.getLong(0)) to c.getString(1)
+                      }
+                  }
+                  if (found.isEmpty()) return "I couldn't find that on your phone."
+                  if (query == null) found.shuffle()
+                  queue = found.take(50)
+                  queueIdx = 0
+                  startTrack()
+                  return "Playing ${queue[0].second}."
+              }
+
+              private fun startTrack() {
+                  player?.release()
+                  player = null
+                  val (uri, _) = queue.getOrNull(queueIdx) ?: return
+                  player = MediaPlayer.create(this, uri)?.apply {
+                      setOnCompletionListener { queueIdx++; startTrack() }
+                      start()
+                  }
+              }
+
+              private fun stopMusic() {
+                  player?.release()
+                  player = null
+                  queue = emptyList()
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  stopMusic()
+                  recognizer?.destroy()
+                  tts.shutdown()
+                  conversation?.close()
+                  engine?.close()
+              }
+          }
+          EOF_8BIT
+          mkdir -p "$(dirname 'settings.gradle.kts')"
+          cat > 'settings.gradle.kts' <<'EOF_8BIT'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "EightBit"
+          include(":app")
+          EOF_8BIT
+          mkdir -p "$(dirname 'build.gradle.kts')"
+          cat > 'build.gradle.kts' <<'EOF_8BIT'
+          plugins {
+              id("com.android.application") version "8.7.2" apply false
+              id("org.jetbrains.kotlin.android") version "2.1.0" apply false
+          }
+          EOF_8BIT
+          mkdir -p "$(dirname 'gradle.properties')"
+          cat > 'gradle.properties' <<'EOF_8BIT'
+          org.gradle.jvmargs=-Xmx3g
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF_8BIT
+          mkdir -p "$(dirname 'app/build.gradle.kts')"
+          cat > 'app/build.gradle.kts' <<'EOF_8BIT'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.project8bit"
+              compileSdk = 35
+              defaultConfig {
+                  applicationId = "com.project8bit"
+                  minSdk = 26
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "0.1"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+          }
+
+          kotlin { jvmToolchain(17) }
+
+          dependencies {
+              implementation("com.google.ai.edge.litertlm:litertlm-android:latest.release")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("androidx.core:core-ktx:1.15.0")
+              implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+          }
+          EOF_8BIT
+          mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
+          cat > 'app/src/main/AndroidManifest.xml' <<'EOF_8BIT'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+
+              <queries>
+                  <intent><action android:name="android.speech.RecognitionService" /></intent>
+              </queries>
+
+              <application
+                  android:label="8-bit"
+                  android:theme="@style/Theme.EightBit">
+                  <uses-native-library android:name="libvndksupport.so" android:required="false" />
+                  <uses-native-library android:name="libOpenCL.so" android:required="false" />
+
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_8BIT
+          mkdir -p "$(dirname 'app/src/main/res/values/themes.xml')"
+          cat > 'app/src/main/res/values/themes.xml' <<'EOF_8BIT'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Theme.EightBit" parent="Theme.AppCompat.DayNight.NoActionBar" />
+          </resources>
+          EOF_8BIT
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build the APK
+        run: gradle assembleDebug --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 8-bit-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+          
